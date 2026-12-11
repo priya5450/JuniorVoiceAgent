@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+.python-version
+
+# IDE and operating system
+.DS_Store
+.idea/
+.vscode/
+
+# Logs and runtime output
+*.log
+*.wav
+jarvis_screen.jpg
+
+# Generated RAG indexes and caches
+*.pkl
+.index.pkl
+.index_*.pkl
+
+# Packaging
+build/
+dist/
+*.egg-info/
