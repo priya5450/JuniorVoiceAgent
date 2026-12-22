@@ -38,3 +38,7 @@ jarvis_screen.jpg
 build/
 dist/
 *.egg-info/
+
+
+# Ignore all ZIP files
+*.zip

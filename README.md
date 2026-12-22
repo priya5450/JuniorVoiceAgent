@@ -288,6 +288,39 @@ git push -u origin main
 The virtual environment, Python cache files, environment files, and generated
 RAG cache files are excluded by `.gitignore`.
 
+## Evaluation
+
+The repository includes a 50-case evaluation set:
+
+```text
+eval_set.jsonl
+evaluate.py
+```
+
+Run offline fast-route, context, and mocked execution cases:
+
+```bash
+venv/bin/python evaluate.py
+```
+
+Run the Ollama planner cases too:
+
+```bash
+venv/bin/python evaluate.py --planner
+```
+
+Useful filters:
+
+```bash
+venv/bin/python evaluate.py --layer fast_route
+venv/bin/python evaluate.py --category file_rag
+venv/bin/python evaluate.py --limit 10
+venv/bin/python evaluate.py --output eval_report.json
+```
+
+The report contains pass rates, tool/argument accuracy, latency percentiles,
+failed cases, and results grouped by layer and category.
+
 ## Current limitations
 
 - Mac-specific tools use AppleScript and macOS command-line utilities.

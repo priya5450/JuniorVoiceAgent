@@ -4,7 +4,7 @@ import threading
 try:
     import tkinter as tk
 except ModuleNotFoundError as e:
-    if e.name != "_tkinter":
+    if e.name not in ("_tkinter", "tkinter"):
         raise
     tk = None
 

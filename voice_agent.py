@@ -5,18 +5,25 @@ import subprocess
 
 import mlx_whisper
 import requests
-import sounddevice as sd
 from scipy.io.wavfile import write
 import collections
 import queue
 import threading
 import time
+import random
 from contextlib import contextmanager
 
 import numpy as np
 import ui
+from tool_contract import run_tool
+import skills as skills_mod
+import guards
+import vad
+import audio
+import wake
+from session import SessionState, SessionStateMachine
 from junior_tools import (
-    BASE_TOOLS, TOOLS as NEW_TOOLS, ctx, tools_prompt, SITE_ALIASES,
+    BASE_TOOLS, TOOLS as NEW_TOOLS, ctx, SITE_ALIASES,
 )
 
 OLLAMA_MODEL = "qwen2.5:3b"
@@ -44,11 +51,16 @@ def _tts_worker():
     while True:
         text = speech_q.get()
         try:
+            audio.pause()
+            ui.set_status("Speaking")
             subprocess.run(
                 ["say", "-v", "Daniel", clean_for_speech(text)],
                 check=False,
             )
         finally:
+            if speech_q.empty():
+                time.sleep(0.3)        # let the speaker tail die out before the mic reopens
+                audio.resume()
             speech_q.task_done()
 
 threading.Thread(target=_tts_worker, daemon=True).start()
@@ -56,10 +68,14 @@ threading.Thread(target=_tts_worker, daemon=True).start()
 def speak(text, block=False):
     print("Agent:", text)
     ui.add_log(f"Agent: {text}")
+    ui.set_status("Speaking")
     speech_q.put(text)
     if block:
         speech_q.join()
-def ask_local_llm(messages, json_mode=False,max_tokens=300):
+def ask_local_llm(messages, json_mode=False, max_tokens=300, schema=None):
+    """Chat with Ollama. `schema` (a JSON schema) constrains the output so the
+    model can only name tools it was given; falls back to plain JSON mode if
+    this Ollama version rejects schemas. Token/time stats go to .last_stats."""
     payload = {
         "model": OLLAMA_MODEL,
         "messages": messages,
@@ -71,211 +87,164 @@ def ask_local_llm(messages, json_mode=False,max_tokens=300):
             "num_ctx": 8192,
         },
     }
-
-    if json_mode:
+    if schema is not None:
+        payload["format"] = schema
+    elif json_mode:
         payload["format"] = "json"
 
-    response = requests.post(
-        OLLAMA_URL,
-        json=payload,
-        timeout=180
-    )
-
+    response = requests.post(OLLAMA_URL, json=payload, timeout=180)
+    if response.status_code == 400 and schema is not None:
+        print("  [ollama rejected the schema; using plain JSON mode]")
+        payload["format"] = "json"
+        response = requests.post(OLLAMA_URL, json=payload, timeout=180)
     response.raise_for_status()
 
-    return response.json()["message"]["content"]
+    data = response.json()
+    ns = 1e9
+    ask_local_llm.last_stats = {
+        "prompt_tokens": data.get("prompt_eval_count", 0),
+        "output_tokens": data.get("eval_count", 0),
+        "prefill_s": data.get("prompt_eval_duration", 0) / ns,
+        "decode_s": data.get("eval_duration", 0) / ns,
+        "load_s": data.get("load_duration", 0) / ns,
+        "total_s": data.get("total_duration", 0) / ns,
+    }
+    return data["message"]["content"]
 
-SYSTEM_PROMPT = """
-You are the decision-making brain of a local Mac voice assistant.
+
+ask_local_llm.last_stats = {}
+
+PROMPT_TEMPLATE = """You are the decision-making brain of a local Mac voice assistant.
 
 Your job is to understand the user's intent, decide whether a tool is needed,
 and return a valid action plan.
 
 AVAILABLE TOOLS:
 
-1. open_app
-   Purpose: Open a supported Mac application.
-   Arguments: {"app_name": "<app name>"}
-   Examples: Chrome, Safari, Finder, VS Code, Calculator, Terminal, Notes.
-
-2. open_website
-   Purpose: Open a supported website directly in Chrome.
-   Arguments: {"site": "<site name>"}
-   Supported websites: YouTube, Google, Gmail, GitHub, GitLab,ChatGPT, LinkedIn, Stack Overflow.
-
-3. google_search
-   Purpose: Open Google search results in Chrome. Use when the user simply wants to search for something.
-   Arguments: {"query": "<search query based on the user's own words>"}
-
-4. search_and_answer
-   Purpose: Search the web, read available webpages, and provide an answer based on the collected information.
-   Use when the user asks to research, explain, summarize, or compare something using online information, or explicitly asks for current information from the web.
-   Arguments: {"query": "<search query based on the user's own words>"}
-
-5. tell_time
-   Purpose: Tell the current date and time.
-   Arguments: {}
-
-6. take_screenshot
-   Purpose: Take a screenshot of the Mac screen.
-   Arguments: {}
-
-7. open_folder
-   Purpose: Open a supported Mac folder.
-   Supported folders: Downloads, Desktop, Documents, Pictures,
-   Movies, Music.
-   Arguments: {"folder_name": "<folder name>"}
-
-%%NEW_TOOLS%% 
+%%TOOLS%%
 
 OUTPUT FORMAT:
 
-Return ONLY valid JSON in this structure:
+Return ONLY valid JSON on a single line (no indentation, no line breaks):
 
-{
-    "actions": [
-        {
-            "tool": "tool_name",
-            "arguments": {}
-        }
-    ],
-    "response": "A short conversational response"
-}
+{"actions": [{"tool": "tool_name", "arguments": {}}], "response": ""}
 
+"response": when you use tools, leave it as an empty string (the program
+speaks the results itself). When no tool is needed, put a short, natural,
+spoken answer or question there.
 
 DECISION RULES:
 
 1. Understand what the user actually wants before selecting a tool.
-
 2. Use only the tools listed above. Never invent a tool or argument.
-
-3. Use google_search when the user wants to see Google search results.
-   Use search_and_answer when the user wants information researched
-   and explained.
-
-4. Do not use search_and_answer for every question.
-   If the user asks a normal question that you can answer directly,
-   respond using the response field and an empty actions list.
-
-5. If the user asks to open an application, use open_app.
-
-6. If the user asks to open a supported website, use open_website.
-
-7. If the user asks for multiple operations, include all required actions
-   in the correct order.
-
-8. Do not add unnecessary actions.
-   For example, google_search already opens Chrome, so do not add
-   open_app before it.
-
-9. If a requested application, website, or operation is unsupported,
-   explain that in the response field. Do not invent alternatives.
-
-10. Keep the response short and natural.
-
-11. Do not claim an action has been completed. The Python program
-    will execute the actions after receiving your plan.
-
-12. Return valid JSON only. Do not include Markdown or explanations
-    outside the JSON.
-
-13. Arguments must come from the user's request, never from examples in this prompt.
-
+3. If the user asks for multiple operations, include all required actions
+   in the correct order (at most 3).
+4. Do not add unnecessary actions.
+5. If a requested operation is unsupported, explain that in the response
+   field. Do not invent alternatives.
+6. Keep any response short and natural.
+7. Do not claim an action has been completed. The Python program
+   executes the actions after receiving your plan.
+8. Return valid JSON only, no Markdown or text outside the JSON.
+9. Arguments must come from the user's request, never from examples.
+10. Use recent conversation context only to resolve pronouns or references
+    such as "it", "that", "the first one", or "delete it".
+    Never invent missing details.
 """
-SYSTEM_PROMPT = SYSTEM_PROMPT.replace("%%NEW_TOOLS%%", tools_prompt())
 
-def understand_command(command):
+_prompt_cache = {}
 
+
+def build_system_prompt(selected=()):
+    """Planner prompt containing only the selected skills' tools and rules.
+    Identical selections give identical text, so Ollama's prompt cache hits."""
+    key = tuple(selected)
+    if key not in _prompt_cache:
+        _prompt_cache[key] = PROMPT_TEMPLATE.replace(
+            "%%TOOLS%%", SKILLS.tools_block(list(key)))
+    return _prompt_cache[key]
+
+
+def understand_command(command, context="", selected=()):
     now = datetime.datetime.now().strftime("%A, %Y-%m-%d %H:%M")
-
+    context_text = f"\nRecent conversation:\n{context}\n" if context else ""
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"[Current date and time: {now}]\n{command}"},
+        {"role": "system", "content": build_system_prompt(selected)},
+        {"role": "user", "content": (
+            f"[Current date and time: {now}]{context_text}\n"
+            f"Current user request: {command}"
+        )},
     ]
-
     try:
-        result = ask_local_llm(messages, json_mode=True, max_tokens=220)
+        result = ask_local_llm(messages, json_mode=True, max_tokens=220,
+                               schema=SKILLS.schema(list(selected)))
+        st = ask_local_llm.last_stats
+        print(f"  [llm: {len(SKILLS.tools_for(list(selected)))} tools, "
+              f"in={st['prompt_tokens']} tok/{st['prefill_s']:.2f}s, "
+              f"out={st['output_tokens']} tok/{st['decode_s']:.2f}s, "
+              f"load={st['load_s']:.2f}s]")
         print("\nRaw LLM output:", result)
-
         return json.loads(result)
-
     except Exception as e:
         print("LLM planning failed:", repr(e))
         return None
+
+
 def _rms(block):
     return float(np.sqrt(np.mean(block.astype(np.float32) ** 2)))
 
-MIN_THRESHOLD = 150      # never go below this
 MAX_NOISE_FLOOR = 500
-noise_floor = 100.0
+noise_floor = 60.0          # band-limited (300-3400 Hz) level, same units as RMS
 
 
 def calibrate_noise(seconds=1.2):
     """Measure ambient loudness once at startup (stay quiet for a second)."""
     global noise_floor
-    block = int(SAMPLE_RATE * 0.03)
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
-                        dtype="int16", blocksize=block) as stream:
-        for _ in range(7):                       # drop the click when the mic opens
-            stream.read(block)
-        levels = [_rms(stream.read(block)[0]) for _ in range(int(seconds / 0.03))]
+    audio.start()
+    audio.flush()
+    for _ in range(7):                       # drop the stream opening transient
+        audio.read()
+    levels = [vad.band_level(audio.read()) for _ in range(int(seconds / 0.03))]
     noise_floor = min(float(np.percentile(levels, 20)), MAX_NOISE_FLOOR)
     print(f"Ambient noise level: {noise_floor:.0f}")
 
 
-def record_until_silence(max_s=15, silence_ms=1600, wait_s=6,
+def record_until_silence(max_s=15, silence_ms=900, wait_s=6,
                          sensitivity=1.0, min_speech_ms=240):
+    """Record one utterance. The Endpointer (vad.py) decides when you stopped;
+    the trace line printed at the end says exactly why it stopped and how long
+    you waited after your last word."""
     global noise_floor
     block = int(SAMPLE_RATE * 0.03)
-    max_silent = int(silence_ms / 30)
-    min_loud = int(min_speech_ms / 30)
-    threshold = max(noise_floor * 1.35, MIN_THRESHOLD) * sensitivity
+    ep = vad.Endpointer(noise_floor, silence_ms=silence_ms, sensitivity=sensitivity,
+                        wait_s=wait_s, max_s=max_s, min_speech_ms=min_speech_ms)
+    blocks = []
+    audio.start()
+    empty_reads = 0
+    while True:
+        try:
+            data = audio.read(timeout=0.5)
+            empty_reads = 0
+        except queue.Empty:
+            empty_reads += 1
+            if empty_reads >= 20:
+                ep.reason = "no_speech"
+                print("  " + ep.trace())
+                return None
+            continue
+        level = vad.band_level(data)
+        blocks.append(data)
+        if not ep.started and level <= ep.start_thr:
+            noise_floor = min(0.95 * noise_floor + 0.05 * level, MAX_NOISE_FLOOR)
+        if ep.update(level) == "stop":
+            break
 
-    preroll = collections.deque(maxlen=14)        # ~400 ms kept before speech starts
-    frames, started, silent = [], False, 0
-    loud_blocks, consec, waited, peak = 0, 0, 0, 0.0
-
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1,
-                        dtype="int16", blocksize=block) as stream:
-        for _ in range(7):                        # drop the click when the mic opens
-            stream.read(block)
-
-        for _ in range(int(max_s / 0.03)):
-            data, _overflow = stream.read(block)
-            level = _rms(data)
-            peak = max(peak, level)
-            loud = level > threshold
-
-            if started:
-                frames.append(data)
-                if loud:
-                    loud_blocks += 1
-                    silent = 0
-                else:
-                    silent += 1
-                    if silent >= max_silent:
-                        break
-            else:
-                preroll.append(data)
-                consec = consec + 1 if loud else 0
-                if consec >= 3:                   # ~90 ms of sustained energy = speech
-                    started = True
-                    frames.extend(preroll)
-                    loud_blocks = consec
-                else:
-                    if not loud:
-                        noise_floor = min(
-                            0.95 * noise_floor + 0.05 * level,
-                            MAX_NOISE_FLOOR,
-                        )
-                    waited += 1
-                    if waited * 0.03 > wait_s:
-                        break
-
-    print(f"  [vad: noise={noise_floor:.0f} threshold={threshold:.0f} peak={peak:.0f}]")
-    if loud_blocks < min_loud:
+    print("  " + ep.trace())
+    if not ep.result().heard_speech:
         return None
-    return np.concatenate(frames).flatten().astype(np.float32) / 32768.0
+    first = max(0, ep.start_i - 1 - 14)                       # ~400 ms before speech
+    last = ep.last_loud_i + 8                                 # ~240 ms after the last word
+    return np.concatenate(blocks[first:last]).flatten().astype(np.float32) / 32768.0
 
 _JUNK = {"you", "bye", "unknown", "unintelligible", "thank you", "thanks",
          "thanks for watching", "thank you for watching", "[blank_audio]", "blank audio"}
@@ -295,7 +264,7 @@ DEFAULT_PROMPT = (
 )
 CONFIRM_PROMPT = "Yes. No. Yes, go ahead. Yes please. Cancel. No, don't."
 
-def listen(sensitivity=1.0, wait_s=6, prompt=None, max_s=20, silence_ms=1600):
+def listen(sensitivity=1.0, wait_s=6, prompt=None, max_s=20, silence_ms=900):
     print("\nListening...")
     with timed("record"):
         audio = record_until_silence(max_s=max_s, silence_ms=silence_ms,
@@ -303,6 +272,7 @@ def listen(sensitivity=1.0, wait_s=6, prompt=None, max_s=20, silence_ms=1600):
     if audio is None:
         return ""
 
+    print(f"  [audio: {len(audio) / SAMPLE_RATE:.1f}s]")
     with timed("stt"):
         result = mlx_whisper.transcribe(
             audio,
@@ -310,6 +280,7 @@ def listen(sensitivity=1.0, wait_s=6, prompt=None, max_s=20, silence_ms=1600):
             language="en",
             initial_prompt= prompt or DEFAULT_PROMPT,
             condition_on_previous_text=False,
+            temperature=0.0,      # one decode pass; the default retries up to 6x on poor audio
         )
 
     command = result["text"].strip()
@@ -325,14 +296,29 @@ REQUIRED_ARGUMENTS = {}
 ALLOWED_ARGUMENTS = {}
 TRANSCRIPT_ARG = {}      # tools whose question is always the raw transcript
 
+pending = {"command": ""}      # text heard during a confirmation that was really the NEXT command
+_NO_RE = re.compile(r"\b(no|nope|cancel|don't|stop)\b", re.I)
+_YES_RE = re.compile(r"\b(yes|yeah|yep|yup|sure|ok|okay|confirm|go ahead|do it)\b", re.I)
+_FILLER_RE = re.compile(r"\b(go ahead|please|do it|sure|yes|yeah|yep|yup|ok|okay|thanks|thank you|"
+                        r"confirm|no|nope|cancel|that|it)\b", re.I)
+
+
 def confirm(question):
+    """Ask a yes/no question. If the reply carries more than the answer
+    ("No. Increase the brightness."), keep the rest for the next turn instead of
+    throwing it away."""
     speak(question, block=True)
     for attempt in range(3):
-        reply = listen(sensitivity=0.6, wait_s=8, prompt=CONFIRM_PROMPT).lower()
-        if re.search(r"\b(no|nope|cancel|don't|stop)\b", reply):
-            return False
-        if re.search(r"\b(yes|yeah|yep|yup|sure|ok|okay|confirm|go ahead|do it)\b", reply):
-            return True
+        raw = listen(sensitivity=0.6, wait_s=8, prompt=CONFIRM_PROMPT,
+                     silence_ms=700, max_s=8)
+        hits = [m for m in (_NO_RE.search(raw), _YES_RE.search(raw)) if m]
+        if hits:
+            first = min(hits, key=lambda m: m.start())
+            rest = raw[first.end():].strip(" ,.!?")
+            if len(re.findall(r"[A-Za-z']+", _FILLER_RE.sub("", rest))) >= 2:
+                pending["command"] = rest
+                print(f"  [kept for next turn: {rest!r}]")
+            return not _NO_RE.fullmatch(first.group(0))        # 'no' -> False, 'yes' -> True
         if attempt < 2:
             speak("Please say yes or no.", block=True)
     return False
@@ -352,6 +338,10 @@ for _tools in (BASE_TOOLS, NEW_TOOLS):
         ALLOWED_ARGUMENTS[_name] = set(_meta["args"])
         if _meta.get("transcript_arg"):
             TRANSCRIPT_ARG[_name] = _meta["transcript_arg"]
+
+
+SKILLS = skills_mod.load({**BASE_TOOLS, **NEW_TOOLS})
+print(f"Loaded {len(SKILLS.skills)} skills covering {len(SKILLS.owner)} tools")
 
 
 def _overlap(a, b):
@@ -447,7 +437,8 @@ def _note_body(rest):
         if new == rest:
             break
         rest = new
-    return rest.strip(" :,.-")
+        rest = rest.strip(" :,.-?!")
+    return rest if re.search(r"\w", rest) else ""    # punctuation only = no text
 
 def fast_route(command):
     """Deterministic routing for predictable commands. Returns a plan or None."""
@@ -457,6 +448,30 @@ def fast_route(command):
     plan = _site_search_plan(t)
     if plan:
         return _act("site_search", site=plan[0], query=plan[1])
+
+    app_names = (
+        "google chrome", "vs code", "chrome", "safari", "finder",
+        "vscode", "calculator", "terminal", "notes", "music", "textedit",
+    )
+    app_pattern = "|".join(re.escape(name) for name in app_names)
+    m = re.search(
+        rf"\b(?:open|launch|start)\s+(?:the\s+)?({app_pattern})\b",
+        t,
+    )
+    if m:
+        return _act("open_app", app_name=m.group(1))
+
+    if re.fullmatch(
+            r"(?:summarize|tell me about|what is in)\s+(?:it|that|this)",
+            t):
+        return _act("ask_documents", question=command)
+
+    if re.fullmatch(
+            r"(?:use|select|choose)\s+(?:the\s+)?"
+            r"(first|second|third|1st|2nd|3rd)\s+(?:one|file)",
+            t):
+        ordinal = re.search(r"(first|second|third|1st|2nd|3rd)", t).group(1)
+        return _act("ask_documents", question=command, path=ordinal)
 
     m = re.search(
         r"\b(?:find|search for|locate)\s+(?:a\s+|the\s+)?(.+?)"
@@ -663,40 +678,217 @@ def fast_route(command):
 
     return None
 
-def execute_actions(result, user_command):
+CHAT_PROMPT = (
+    "You are Junior, a friendly voice assistant on a Mac. Answer in one or two "
+    "short spoken sentences. Plain text only: no lists, markdown or emojis. If "
+    "you are not sure, or the answer depends on current information, say so "
+    "briefly and offer to search the web."
+)
+
+
+def answer_directly(command, context=""):
+    """One small LLM call with no tools: for questions and small talk.
+    The prompt is ~60 tokens, so prefill is negligible and it never opens
+    Chrome or runs a web search for 'what is the capital of France'."""
+    user = (f"Recent conversation:\n{context}\n\n" if context else "") + command
+    try:
+        text = ask_local_llm(
+            [{"role": "system", "content": CHAT_PROMPT},
+             {"role": "user", "content": user}],
+            max_tokens=90,
+        )
+        st = ask_local_llm.last_stats
+        print(f"  [chat: in={st['prompt_tokens']} tok/{st['prefill_s']:.2f}s, "
+              f"out={st['output_tokens']} tok/{st['decode_s']:.2f}s]")
+        return guards.trim_to_sentence(text) or "Sorry, I don't have an answer to that."
+    except Exception as e:
+        print("Chat answer failed:", repr(e))
+        return "Sorry, I couldn't think of an answer to that."
+
+
+def plan_command(command, harness, allow_llm=True):
+    """Everything between 'heard' and 'execute'. run_agent() and the replay
+    tests both call this, so what we test is what runs.
+
+    Tiers, cheapest first:
+      ack     - "no", "that's all": acknowledged without running anything
+      replay  - "again" style repeats of the previous action
+      fast    - regex router (guarded by skills and a multi-step check)
+      chat    - a question/small talk that no tool skill claimed: answer directly
+      llm     - the tool planner, shown only the matching skills' tools
+    Returns (resolved_command, plan, tier, selected_skills)."""
+    resolved = harness.resolve_contextual_command(command)
+    plan = harness.resolve_contextual_plan(command)
+    file_selected = bool(ctx.selected_file or ctx.search_matches)
+    selected = SKILLS.select(resolved, file_selected=file_selected)
+    tier = "replay"
+    if plan is None and guards.dismissal(resolved) is not None:
+        return resolved, {"actions": [], "response": guards.dismissal(resolved)}, "ack", selected
+    if plan is None:
+        plan = fast_route(resolved)
+        tier = "fast"
+        if plan is not None:
+            ok, bad = SKILLS.allows(plan, selected)
+            if not ok:
+                print(f"  [guard: fast route's '{bad}' vetoed, no matching skill]")
+                plan = None
+            elif guards.drops_steps(resolved, plan):
+                print("  [guard: fast route would drop part of a multi-step command]")
+                plan = None
+        if plan is None:
+            if guards.looks_like_chat(resolved, selected):
+                tier = "chat"
+                if allow_llm:
+                    plan = {"actions": [],
+                            "response": answer_directly(resolved, harness.context_for_prompt())}
+            else:
+                tier = "llm"
+                if allow_llm:
+                    plan = understand_command(resolved, harness.context_for_prompt(), selected)
+                    plan = guards.enforce_slots(resolved, plan)
+    return resolved, harness.validate_plan(plan), tier, selected
+
+
+class DecisionHarness:
+    def __init__(self, history_limit=4):
+        self.history = collections.deque(maxlen=history_limit)
+        self.last_tool = ""
+        self.last_args = {}
+        self.last_success = True
+        self.last_plan = None
+
+    def context_for_prompt(self):
+        lines = []
+        for turn in self.history:
+            lines.append(f"User: {turn['command']}")
+            if turn.get("response"):
+                lines.append(f"Assistant: {turn['response']}")
+            if turn.get("tool"):
+                lines.append(f"Last tool: {turn['tool']}")
+        return "\n".join(lines)[-900:]
+
+    def resolve_contextual_command(self, command):
+        t = command.lower().strip(" .!?")
+        pronoun = re.search(r"\b(it|that|this)\b", t)
+        if not pronoun:
+            return command
+
+        args = self.last_args
+        if re.search(r"\b(delete|remove|cancel)\b", t):
+            if self.last_tool == "schedule_event":
+                title = args.get("title", "")
+                if title:
+                    return f"delete meeting with {title}"
+            if self.last_tool == "add_reminder":
+                text = args.get("text", "")
+                if text:
+                    return f"delete reminder {text}"
+            if self.last_tool == "add_note":
+                text = args.get("text", "")
+                if text:
+                    return f"delete note {text}"
+
+        if re.search(r"\b(update|change|move|reschedule)\b", t):
+            if self.last_tool == "schedule_event":
+                title = args.get("title", "")
+                if title:
+                    return f"{command} meeting with {title}"
+
+        return command
+
+    def resolve_contextual_plan(self, command):
+        if (self.last_success and self.last_plan
+                and re.search(r"\b(again|repeat)\b", command, flags=re.I)):
+            return self.last_plan
+        return None
+
+    def validate_plan(self, result):
+        if not isinstance(result, dict):
+            return None
+        actions = result.get("actions")
+        if not isinstance(actions, list):
+            return {"actions": [], "response": result.get("response", "")}
+
+        cleaned = []
+        for action in actions[:3]:
+            if not isinstance(action, dict):
+                continue
+            tool_name = action.get("tool")
+            arguments = action.get("arguments") or {}
+            if tool_name not in TOOL_REGISTRY or not isinstance(arguments, dict):
+                continue
+            allowed = ALLOWED_ARGUMENTS[tool_name]
+            arguments = {
+                key: value for key, value in arguments.items()
+                if key in allowed
+            }
+            cleaned.append({"tool": tool_name, "arguments": arguments})
+
+        return {
+            "actions": cleaned,
+            "response": result.get("response", ""),
+        }
+
+    def record_action(self, tool_name, arguments, success):
+        self.last_tool = tool_name
+        self.last_args = dict(arguments)
+        self.last_success = success
+
+    def record_turn(self, command, result, execution_status):
+        response = result.get("response", "") if isinstance(result, dict) else ""
+        self.last_plan = result
+        self.last_success = execution_status.get("success", False)
+        self.history.append({
+            "command": command,
+            "response": response,
+            "tool": self.last_tool,
+            "success": execution_status.get("success", False),
+        })
+
+
+def execute_actions(result, user_command, harness=None):
     if not isinstance(result, dict):
         speak("I couldn't understand that request.")
-        return
+        return {"success": False, "failed_tools": []}
 
     actions = result.get("actions")
     if not isinstance(actions, list) or not actions:
         speak(result.get("response") or "I couldn't understand that request.")
-        return
+        return {"success": bool(result.get("response")), "failed_tools": []}
     
     deduped = []
     for a in actions:
         if not deduped or a != deduped[-1]:
-                deduped.append(a)
-        actions = deduped[:3]
+            deduped.append(a)
+    actions = deduped[:3]
    
+    failed_tools = []
+    results = []
+    find_file_failed = False
     for action in actions:
         if not isinstance(action, dict):
             speak("Invalid action received.")
-            return
+            failed_tools.append("invalid_action")
+            continue
         tool_name = action.get("tool")
         
         arguments = action.get("arguments") or {}
         if not isinstance(arguments, dict):
             speak("Invalid tool arguments.")
-            return
+            failed_tools.append("invalid_arguments")
+            continue
 
         if tool_name == "respond":
             speak(str(arguments.get("message", "")))
             continue
 
+        if tool_name == "ask_documents" and find_file_failed:
+            continue
+
         if tool_name not in TOOL_REGISTRY:
             speak("I don't have permission to perform that action.")
-            return
+            failed_tools.append(tool_name)
+            continue
        
         tool_name, arguments = _fix_routing(tool_name, arguments, user_command)
         ctx.user_command = user_command
@@ -716,15 +908,33 @@ def execute_actions(result, user_command):
 
         if not REQUIRED_ARGUMENTS[tool_name] <= set(arguments):
             speak("I didn't catch all the details for that. Could you say it again?")
-            return
+            failed_tools.append(tool_name)
+            if harness:
+                harness.record_action(tool_name, arguments, False)
+            if tool_name == "find_file":
+                find_file_failed = True
+            continue
 
-        try:
-            print(f"Executing: {tool_name} {arguments}")
-            TOOL_REGISTRY[tool_name](**arguments)
-        except Exception as e:
-            print("Tool execution failed:", repr(e))
-            speak(f"I couldn't complete {tool_name.replace('_', ' ')}.")
-            return
+        print(f"Executing: {tool_name} {arguments}")
+        res = run_tool(tool_name, TOOL_REGISTRY[tool_name], arguments, ctx,
+                       expect_value=(tool_name == "find_file"))
+        results.append(res)
+        print(f"  [{res.as_log()}]")
+        if not res.ok:
+            failed_tools.append(tool_name)
+            if res.error == "exception":
+                print("Tool execution failed:", res.data)
+                speak(f"I couldn't complete {tool_name.replace('_', ' ')}.")
+            if tool_name == "find_file":
+                find_file_failed = True
+        if harness:
+            harness.record_action(tool_name, arguments, res.ok)
+
+    return {
+        "success": not failed_tools,
+        "failed_tools": failed_tools,
+        "results": results,
+    }
 
 
 
@@ -738,44 +948,161 @@ def warm_up():
         )
     with timed("ollama warm-up"):
         ask_local_llm(
-            [{"role": "system", "content": SYSTEM_PROMPT},
+            [{"role": "system", "content": build_system_prompt(())},
              {"role": "user", "content": "hello"}],
             json_mode=True, max_tokens=20,
         )
     calibrate_noise()
+    threading.Thread(target=prewarm_prompts, daemon=True).start()
 
+
+def prewarm_prompts():
+    """Ollama only pays full prefill the FIRST time it sees a prompt (about
+    2.5s for a skill prompt, 8s for the all-tools one, measured on this Mac);
+    afterwards it reuses the cache (~0.1s). So read every skill prompt once,
+    in the background, right after startup."""
+    t0 = time.perf_counter()
+    prompts = [CHAT_PROMPT] + [build_system_prompt((n,)) for n in SKILLS.skills]
+    prompts.append(build_system_prompt(()))
+    for system in prompts:
+        try:
+            ask_local_llm([{"role": "system", "content": system},
+                           {"role": "user", "content": "hi"}], max_tokens=1)
+        except Exception as e:
+            print("prewarm failed:", repr(e))
+            return
+    print(f"  [prompt cache primed: {len(prompts)} prompts in {time.perf_counter() - t0:.1f}s]")
+
+GREETINGS = ["Hi, how can I help?", "Yes, I'm listening.", "Hello! What can I do for you?"]
+
+_WAKE_PHRASE_RE = re.compile(
+    r"^\W*(?:(?:hey|hi|hello|ok|okay)\W+)?(?:jarvis|jervis|jarvas|junior)\b[\s,.!:;-]*", re.I)
+
+
+def strip_wake_phrase(text):
+    """'Hey Jarvis, open Google' -> 'open Google';  'Hey Jarvis' -> ''."""
+    return _WAKE_PHRASE_RE.sub("", text or "", count=1).strip()
 
 def run_agent():
+    harness = DecisionHarness()
     ui.set_status("Getting ready...")
     warm_up()
-    speak("Hello, I'm Junior. What can I do for you?", block=True)
+    try:
+        detector = wake.WakeDetector()
+    except Exception as exc:
+        ui.set_status("Wake detector unavailable")
+        print(exc)
+        return
 
+    state = SessionStateMachine()
+    ui.set_status("Standby")
+
+    def beep(sound):
+        audio.pause()
+        subprocess.run(["afplay", sound], check=False)
+        audio.resume()
+
+    def process_command(command):
+        """Run one user turn and report whether it produced a follow-up."""
+        if len(command) < 3:
+            return False
+        normalized = command.lower().strip(" .!?")
+        if normalized in {"quit", "exit"}:
+            speak("Goodbye.", block=True)
+            ui.shutdown_requested.set()
+            return False
+        if normalized in {"stop", "goodbye", "that's all"}:
+            speak("Okay.", block=True)
+            state.standby()
+            return False
+
+        state.command_received()
+        ui.set_status("Thinking")
+        with timed("plan"):
+            resolved_command, result, tier, selected = plan_command(command, harness)
+            print(f"  [route: {tier}; skills: {selected or 'none matched'}]")
+        if tier == "ack":
+            if result and result.get("response"):
+                speak(result["response"], block=True)
+            state.response_finished(follow_up=False)
+            return False
+        with timed("execute"):
+            execution_status = execute_actions(result, resolved_command, harness)
+        harness.record_turn(command, result, execution_status)
+        state.response_finished(follow_up=True)
+        return True
+
+    def go_standby(play_beep=True):
+        state.standby()
+        if play_beep:
+            beep("/System/Library/Sounds/Purr.aiff")
+        detector.reset()                  # forget the last "Hey Jarvis"
+        print("[session: -> STANDBY]")
+    
+    fresh_wake = False
+    wake_chunks = []
     while not ui.shutdown_requested.is_set():
         try:
-            speech_q.join()
-            time.sleep(0.4)
-            ui.set_status("Listening...")
-            command = listen()
-
-            if len(command) < 3:         # silence / Whisper junk
+            # ---- STANDBY: only the wake-word model hears the mic
+            if state.state == SessionState.STANDBY:
+                ui.set_status("Standby")
+                try:
+                    wake_chunks.append(audio.read(timeout=0.5))
+                except queue.Empty:
+                    continue
+                wake_samples = np.concatenate(wake_chunks)
+                while len(wake_samples) >= 1280:
+                    chunk = wake_samples[:1280]
+                    wake_samples = wake_samples[1280:]
+                    if detector.detect(chunk, time.monotonic()):
+                        wake_samples = np.zeros(0, dtype=np.int16)
+                        state.wake()
+                        fresh_wake = True
+                        ui.set_status("Listening")
+                        print("[session: STANDBY -> ACTIVE]")
+                        break
+                wake_chunks = [wake_samples] if len(wake_samples) else []
                 continue
-            if command.lower().strip(" .!?") in {"exit", "quit", "stop", "goodbye"}:
-                speak("Goodbye.", block=True)
-                ui.shutdown_requested.set()
-                break
-            
-            ui.set_status("Working on it...")
-            with timed("plan"):
-                result = fast_route(command) or understand_command(command)
-            with timed("execute"):
-                execute_actions(result, command)
-            speak("Is there anything else I can help you with?")
-            ui.set_status("Ready")
+
+            # ---- ACTIVE / FOLLOW_UP
+            if pending["command"]:            # said during a confirmation: handle it FIRST
+                command, pending["command"] = pending["command"], ""
+                print(f"Carried over: {command}")
+            else:
+                ui.set_status("Listening")
+                if fresh_wake:
+                    fresh_wake = False
+                    # 1) command in the same breath? ("Hey Jarvis, open Google")
+                    command = strip_wake_phrase(listen(wait_s=1.2))
+                    if not command:
+                        # 2) only the wake word was said: greet, then wait for the command
+                        speak(random.choice(GREETINGS), block=True)
+                        command = strip_wake_phrase(listen(wait_s=6))
+                else:
+                    if state.state == SessionState.FOLLOW_UP:
+                        audio.flush()         # drop audio captured while thinking
+                    wait_s = 6 if state.state == SessionState.ACTIVE else 8
+                    command = strip_wake_phrase(listen(wait_s=wait_s))
+
+            if command:
+                process_command(command)
+                speech_q.join()               # reply (and mic resume) finished
+                if state.state == SessionState.FOLLOW_UP:
+                    state.restart_follow_up() # 8 s window starts NOW, not before TTS
+                elif state.state == SessionState.STANDBY:
+                    go_standby()
+                continue
+
+            # nothing usable heard
+            if state.deadline is None or state.expired():
+                go_standby()
 
         except KeyboardInterrupt:
             ui.shutdown_requested.set()
             break
-
+        except Exception as exc:              # never leave the session stuck in THINKING
+            print("Session error:", repr(exc))
+            go_standby(play_beep=False)
 
 if __name__ == "__main__":
     if not ui.is_available():

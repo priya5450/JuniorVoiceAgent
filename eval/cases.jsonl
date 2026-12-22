@@ -1,0 +1,62 @@
+{"say": "open chrome", "expect": [{"tool": "open_app", "args": {"app_name": "chrome"}}]}
+{"say": "launch vs code", "expect": [{"tool": "open_app", "args": {"app_name": "vs code"}}]}
+{"say": "open youtube and search for lo-fi music", "expect": [{"tool": "site_search", "args": {"site": "youtube", "query": "lo-fi music"}}]}
+{"say": "search python tutorials on youtube", "expect": [{"tool": "site_search", "args": {"site": "youtube", "query": "python tutorials"}}]}
+{"say": "find resume pdf", "expect": [{"tool": "find_file", "args": {"query": "resume", "extension": "pdf"}}]}
+{"say": "find the resume pdf and tell me what is in it", "expect": [{"tool": "find_file", "args": {"query": "resume"}}, {"tool": "ask_documents"}]}
+{"say": "summarize it", "expect": [{"tool": "ask_documents"}], "state": {"selected_file": "resume.pdf"}}
+{"say": "use the second one", "expect": [{"tool": "ask_documents", "args": {"path": "second"}}], "state": {"search_matches": ["resume.pdf", "resume_old.pdf", "cv.pdf"]}}
+{"say": "remind me to send the report today at 5 pm", "expect": [{"tool": "add_reminder", "args": {"text": "send the report"}}]}
+{"say": "take a note buy milk and eggs", "expect": [{"tool": "add_note", "args": {"text": "buy milk and eggs"}}]}
+{"say": "what's my battery", "expect": [{"tool": "get_battery"}]}
+{"say": "increase the brightness", "expect": [{"tool": "system_brightness", "args": {"action": "up"}}]}
+{"say": "turn the volume up", "expect": [{"tool": "system_volume", "args": {"action": "up"}}]}
+{"say": "set the volume to 40 percent", "expect": [{"tool": "system_volume", "args": {"action": "set", "level": "40"}}]}
+{"say": "mute", "expect": [{"tool": "system_volume", "args": {"action": "mute"}}]}
+{"say": "pause the music", "expect": [{"tool": "media_control", "args": {"action": "pause"}}]}
+{"say": "next song", "expect": [{"tool": "media_control", "args": {"action": "next"}}]}
+{"say": "play shape of you", "expect": [{"tool": "play_music", "args": {"query": "shape of you"}}]}
+{"say": "set a timer for 10 minutes", "expect": [{"tool": "set_timer", "args": {"minutes": "10"}}]}
+{"say": "set a timer for 30 seconds", "expect": [{"tool": "set_timer", "args": {"minutes": "0.5"}}]}
+{"say": "what's the weather in indore", "expect": [{"tool": "get_weather", "args": {"city": "indore"}}]}
+{"say": "give me my morning briefing", "expect": [{"tool": "morning_briefing"}]}
+{"say": "what time is it", "expect": [{"tool": "tell_time"}]}
+{"say": "take a screenshot", "expect": [{"tool": "take_screenshot"}]}
+{"say": "what's on my screen", "expect": [{"tool": "describe_screen"}]}
+{"say": "what's on my calendar tomorrow", "expect": [{"tool": "get_calendar", "args": {"days": "1"}}]}
+{"say": "what's on my calendar", "expect": [{"tool": "get_calendar", "args": {"days": "7"}}]}
+{"say": "delete the meeting with rahul", "expect": [{"tool": "delete_event", "args": {"title": "rahul"}}]}
+{"say": "delete the reminder to call mom", "expect": [{"tool": "delete_reminder", "args": {"title": "call mom"}}]}
+{"say": "delete the note shopping", "expect": [{"tool": "delete_note", "args": {"title": "shopping"}}]}
+{"say": "delete it", "prior": {"tool": "schedule_event", "args": {"title": "design review"}}, "expect": [{"tool": "delete_event", "args": {"title": "design review"}}]}
+{"say": "delete that", "prior": {"tool": "add_reminder", "args": {"text": "call mom"}}, "expect": [{"tool": "delete_reminder", "args": {"title": "call mom"}}]}
+{"say": "I need to find my keys", "not_fast": true, "expect": []}
+{"say": "tell me about the history of rome", "not_fast": true, "expect": []}
+{"say": "summarize this article for me", "not_fast": true, "expect": []}
+{"say": "skip the intro of this tutorial", "not_fast": true, "expect": []}
+{"say": "search the web for the latest ai news", "tier": "llm", "expect": [{"tool": "search_and_answer"}]}
+{"say": "schedule a design review tomorrow at 3:30 pm", "tier": "llm", "expect": [{"tool": "schedule_event", "args": {"title": "design review"}}]}
+{"say": "open my downloads folder", "tier": "llm", "expect": [{"tool": "open_folder", "args": {"folder_name": "downloads"}}]}
+{"say": "who wrote the book atomic habits", "tier": "chat", "expect": []}
+{"say": "it", "not_fast": true, "expect": []}
+{"say": "summarize it", "not_fast": true, "expect": []}
+{"say": "what's playing", "expect": [{"tool": "media_control", "args": {"action": "now_playing"}}]}
+{"say": "could you make it a bit quieter", "tier": "llm", "expect": [{"tool": "system_volume", "args": {"action": "down"}}]}
+{"say": "remind me tomorrow at nine to renew my passport", "tier": "llm", "expect": [{"tool": "add_reminder", "args": {"text": "renew"}}]}
+{"say": "schedule a meeting with priya", "tier": "llm", "expect": []}
+{"say": "move my design review to friday at 4 pm", "tier": "llm", "expect": [{"tool": "update_event", "args": {"title": "design review"}}]}
+{"say": "open github and search for ollama", "tier": "llm", "expect": [{"tool": "site_search", "args": {"site": "github", "query": "ollama"}}]}
+{"say": "google best laptops under 50000", "tier": "llm", "expect": [{"tool": "google_search"}]}
+{"say": "open safari and then open my pictures folder", "tier": "llm", "expect": [{"tool": "open_app", "args": {"app_name": "safari"}}, {"tool": "open_folder", "args": {"folder_name": "pictures"}}]}
+{"say": "what is the capital of france", "tier": "chat", "expect": []}
+{"say": "how are you", "tier": "chat", "expect": []}
+{"say": "explain how photosynthesis works", "tier": "chat", "expect": []}
+{"say": "compare iphone and pixel using the latest reviews", "tier": "llm", "expect": [{"tool": "search_and_answer"}]}
+{"say": "tell me a fun fact about octopuses", "tier": "chat", "expect": []}
+{"say": "thanks", "tier": "chat", "expect": []}
+{"say": "what does api stand for", "tier": "chat", "expect": []}
+{"say": "open safari and then open my pictures folder", "not_fast": true, "expect": []}
+{"say": "what's the weather in indore and what's my battery", "not_fast": true, "expect": []}
+{"say": "set a timer for 5 minutes and remind me to stretch", "not_fast": true, "expect": []}
+{"say": "schedule a meeting with priya tomorrow", "tier": "llm", "expect": []}
+{"say": "what's the latest news on openai", "tier": "llm", "expect": [{"tool": "search_and_answer"}]}

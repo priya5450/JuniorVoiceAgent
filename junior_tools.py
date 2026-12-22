@@ -625,6 +625,18 @@ def set_timer(minutes, label=""):
     t.start()
     ctx.speak(f"Timer set for {_dur(secs)}.")
 
+_DICTATION_LEAD = re.compile(
+    r"^(?:(?:yes|yeah|ok|okay|so|um|uh)[, ]*)?(?:please[, ]*)?"
+    r"(?:(?:take|make|add|write|save)(?: down)?(?: a)? note|note(?: down)?|write down)"
+    r"(?: that)?[, ]*", re.I)
+
+
+def _clean_dictation(text):
+    """'Yes, please note that I ordered a fan' -> 'I ordered a fan'."""
+    cleaned = _DICTATION_LEAD.sub("", text.strip()).strip()
+    return (cleaned[:1].upper() + cleaned[1:]) if cleaned else text.strip()
+
+
 def add_note(text=""):
     text = (text or "").strip()
     if not text:                                   # no content yet -> take dictation
@@ -634,12 +646,16 @@ def add_note(text=""):
         if not text:
             ctx.speak("I didn't catch anything, so I didn't save a note.")
             return
+    text = _clean_dictation(text)
     try:
-        _app_script("Notes", f'tell application "Notes"\n'
-                             f'make new note with properties {{body:"{_q(text)}"}}\n'
-                             f'activate\n'
-                             f'end tell')
-        ctx.speak("Saved your note in Notes and opened the app.")
+        # `show` opens the new note in a window; plain `activate` can leave Notes
+        # running with no window (looks like "it didn't open").
+        _app_script("Notes", 'tell application "Notes"\n'
+                             'activate\n'
+                             f'set n to make new note with properties {{body:"{_q(text)}"}}\n'
+                             'show n\n'
+                             'end tell')
+        ctx.speak("Saved your note in Notes.")
     except Exception as e:
         print("Notes failed, using file fallback:", e)
         path = os.path.expanduser("~/Documents/voice_notes.md")
